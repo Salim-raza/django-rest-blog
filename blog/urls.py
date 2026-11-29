@@ -1,7 +1,14 @@
-from django.urls import path
-from .views import blog_list_create, blog_details
+from .views import CommentDetailView, PostCommentListCreateView, PostLikeView, PostViewSet
+from rest_framework.routers import DefaultRouter
+from django.urls import include, path
+
+
+router = DefaultRouter()
+router.register("posts", PostViewSet, basename="post")
 
 urlpatterns = [
-    path("create_list/", blog_list_create, name="blog_list_create"),
-    path("update_delete/<slug:slug>/", blog_details, name="blog_details"),
+    path("posts/<int:pk>/like/", PostLikeView.as_view(), name="post-like"),
+    path("posts/<int:pk>/comments/", PostCommentListCreateView.as_view(), name="post-comments"),
+    path("comments/<int:pk>/", CommentDetailView.as_view(), name="comment-detail"),
+    path("", include(router.urls)),
 ]

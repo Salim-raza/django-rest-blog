@@ -1,152 +1,296 @@
-from rest_framework.decorators import api_view, permission_classes, authentication_classes
-from accounts.permissions import IsAuthor, IsAuthorORIsViewer
-from rest_framework_simplejwt.authentication import JWTAuthentication
+from django.db import IntegrityError
+from django.db.models import BooleanField, Count, Exists, OuterRef, Value
 from django.shortcuts import get_object_or_404
-from rest_framework.response import Response
+from django.utils.decorators import method_decorator
 from drf_yasg.utils import swagger_auto_schema
-from .serializers import BlogSerializer
-from rest_framework import status
-from drf_yasg import openapi
-from .models import Blog
+from rest_framework import generics, status, viewsets
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
-# Create your views here.
-@swagger_auto_schema(
-    methods=["GET"],
-    operation_summary="Get All Blogs",
-    operation_description="Retrieve all blog posts.",
-    responses={
-        200: BlogSerializer(many=True),
-        401: "Authentication required."
-    }
+from .models import Comment, Like, Post
+from .permissions import CanCreateBlogOrReadOnly, IsOwnerOrReadOnly
+from .serializers import (
+    CommentSerializer,
+    CommentWriteSerializer,
+    PostSerializer,
+    PostWriteSerializer,
 )
-@swagger_auto_schema(
-    methods=["POST"],
-    operation_summary="Create Blog",
-    operation_description="Only Author can create a blog post.",
-    request_body=BlogSerializer,
-    responses={
-        201: BlogSerializer,
-        400: "Validation Error",
-        401: "Authentication required.",
-        403: "Only Author can create blog."
-    }
+
+
+class ResponseSerializerMixin:
+    """Serialize write responses using a dedicated read serializer."""
+
+    response_serializer_class = None
+
+    def _serialize_response(self, instance, status_code, headers=None):
+        response_serializer = self.response_serializer_class(
+            instance,
+            context=self.get_serializer_context(),
+        )
+        return Response(response_serializer.data, status=status_code, headers=headers)
+
+
+@method_decorator(
+    name="list",
+    decorator=swagger_auto_schema(
+        tags=["Posts"],
+        operation_summary="List All Posts",
+        operation_description="Retrieve all blog posts created by any user.",
+    ),
 )
-@api_view(["GET", "POST"])
-@permission_classes([IsAuthorORIsViewer])
-@authentication_classes([JWTAuthentication])
-def blog_list_create(request):
-    
-    if request.method == "GET":
-        blogs = Blog.objects.all()
-        serializer = BlogSerializer(blogs, many=True)
-        return Response(serializer.data)
+@method_decorator(
+    name="create",
+    decorator=swagger_auto_schema(
+        tags=["Posts"],
+        operation_summary="Create a Post",
+        operation_description=(
+            "Create a new blog post using only title and content. "
+            "Requires the author role; the authenticated user is automatically assigned as the author."
+        ),
+        request_body=PostWriteSerializer,
+        responses={201: PostSerializer},
+    ),
+)
+@method_decorator(
+    name="retrieve",
+    decorator=swagger_auto_schema(
+        tags=["Posts"],
+        operation_summary="Retrieve a Post",
+        operation_description="Retrieve details of a specific blog post by ID.",
+    ),
+)
+@method_decorator(
+    name="update",
+    decorator=swagger_auto_schema(
+        tags=["Posts"],
+        operation_summary="Update a Post (Full)",
+        operation_description="Fully update an existing blog post. Only the post owner can update it.",
+        request_body=PostWriteSerializer,
+        responses={200: PostSerializer},
+    ),
+)
+@method_decorator(
+    name="partial_update",
+    decorator=swagger_auto_schema(
+        tags=["Posts"],
+        operation_summary="Update a Post (Partial)",
+        operation_description="Partially update an existing blog post. Only the post owner can update it.",
+        request_body=PostWriteSerializer,
+        responses={200: PostSerializer},
+    ),
+)
+@method_decorator(
+    name="destroy",
+    decorator=swagger_auto_schema(
+        tags=["Posts"],
+        operation_summary="Delete a Post",
+        operation_description="Delete an existing blog post. Only the post owner can delete it.",
+    ),
+)
+class PostViewSet(ResponseSerializerMixin, viewsets.ModelViewSet):
+    serializer_class = PostSerializer
+    response_serializer_class = PostSerializer
+    permission_classes = [IsAuthenticated, CanCreateBlogOrReadOnly, IsOwnerOrReadOnly]
 
-    if not IsAuthor().has_permission(request, None):
-        return Response(
-            {"detail": "Only Author can create blog."},
-            status=status.HTTP_403_FORBIDDEN
+    def get_serializer_class(self):
+        if self.action in ("create", "update", "partial_update"):
+            return PostWriteSerializer
+        return PostSerializer
+
+    def get_queryset(self):
+        queryset = Post.objects.select_related("author").annotate(
+            _likes_count=Count("likes", distinct=True),
+            _comments_count=Count("comments", distinct=True),
         )
+        user = getattr(self.request, "user", None)
+        if user and user.is_authenticated:
+            queryset = queryset.annotate(
+                _is_liked=Exists(Like.objects.filter(post=OuterRef("pk"), user=user))
+            )
+        else:
+            queryset = queryset.annotate(
+                _is_liked=Value(False, output_field=BooleanField())
+            )
+        return queryset
 
-    serializer = BlogSerializer(data=request.data)
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        # Attach the authenticated user from JWT auth as author; ignore any client-sent author/userId.
+        self.perform_create(serializer)
+        headers = self.get_success_headers(serializer.data)
+        return self._serialize_response(serializer.instance, status.HTTP_201_CREATED, headers=headers)
 
-    if serializer.is_valid():
-        serializer.save(author=request.user)
-        return Response(
-            serializer.data,
-            status=status.HTTP_201_CREATED
-        )
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        self.perform_update(serializer)
+        return self._serialize_response(serializer.instance, status.HTTP_200_OK)
 
-    return Response(
-        serializer.errors,
-        status=status.HTTP_400_BAD_REQUEST
+    def perform_create(self, serializer):
+        serializer.save(author=self.request.user)
+
+
+class PostLikeView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @swagger_auto_schema(
+        tags=["Likes"],
+        operation_summary="Like a Post",
+        operation_description="Like a blog post. Duplicate likes by the same user are prevented.",
+        responses={
+            201: "Post liked successfully.",
+            400: "You have already liked this post.",
+            404: "Post not found.",
+        },
     )
+    def post(self, request, pk):
+        post = get_object_or_404(Post, pk=pk)
+        try:
+            _, created = Like.objects.get_or_create(user=request.user, post=post)
+        except IntegrityError:
+            created = False
 
-
-slug_parameter = openapi.Parameter(
-    "slug",
-    openapi.IN_PATH,
-    description="Enter the blog slug",
-    type=openapi.TYPE_STRING,
-    required=True
-)
-
-
-@swagger_auto_schema(
-    methods=["GET"],
-    operation_summary="Get Blog Details",
-    operation_description="Retrieve blog details using slug.",
-    manual_parameters=[slug_parameter],
-    responses={
-        200: BlogSerializer,
-        404: "Blog not found."
-    }
-)
-@swagger_auto_schema(
-    methods=["PUT", "PATCH"],
-    operation_summary="Update Blog",
-    operation_description="Update blog using slug. Only the owner Author can update.",
-    manual_parameters=[slug_parameter],
-    request_body=BlogSerializer,
-    responses={
-        200: BlogSerializer,
-        400: "Validation Error",
-        403: "Permission denied.",
-        404: "Blog not found."
-    }
-)
-@swagger_auto_schema(
-    methods=["DELETE"],
-    operation_summary="Delete Blog",
-    operation_description="Delete blog using slug. Only the owner Author can delete.",
-    manual_parameters=[slug_parameter],
-    responses={
-        200: "Blog deleted successfully.",
-        403: "Permission denied.",
-        404: "Blog not found."
-    }
-)
-@api_view(["GET", "PUT", "PATCH", "DELETE"])
-@permission_classes([IsAuthorORIsViewer])
-@authentication_classes([JWTAuthentication])
-def blog_details(request, slug):
-
-    blog = get_object_or_404(Blog, slug=slug)
-
-    if request.method == "GET":
-        serializer = BlogSerializer(blog)
-        return Response(serializer.data)
-
-    if not IsAuthor().has_permission(request, None):
+        if not created:
+            return Response(
+                {"detail": "You have already liked this post."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         return Response(
-            {"detail": "Only Author can update or delete blog."},
-            status=status.HTTP_403_FORBIDDEN
-        )
-        
-    if blog.author != request.user:
-        return Response(
-            {"detail": "You can only modify your own blog."},
-            status=status.HTTP_403_FORBIDDEN
+            {
+                "detail": "Post liked successfully.",
+                "likes_count": post.likes.count(),
+            },
+            status=status.HTTP_201_CREATED,
         )
 
-    if request.method in ["PUT", "PATCH"]:
-        serializer = BlogSerializer(
-            blog,
-            data=request.data,
-            partial=request.method == "PATCH"
-        )
-
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
+    @swagger_auto_schema(
+        tags=["Likes"],
+        operation_summary="Unlike a Post",
+        operation_description="Remove the authenticated user's like from a blog post.",
+        responses={
+            200: "Post unliked successfully.",
+            404: "Post or like not found.",
+        },
+    )
+    def delete(self, request, pk):
+        post = get_object_or_404(Post, pk=pk)
+        deleted_count, _ = Like.objects.filter(user=request.user, post=post).delete()
+        if deleted_count == 0:
+            return Response(
+                {"detail": "You have not liked this post."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
         return Response(
-            serializer.errors,
-            status=status.HTTP_400_BAD_REQUEST
+            {
+                "detail": "Post unliked successfully.",
+                "likes_count": post.likes.count(),
+            },
+            status=status.HTTP_200_OK,
         )
 
-    if request.method == "DELETE":
-        blog.delete()
-        return Response(
-            {"detail": "Blog deleted successfully."},
-            status=status.HTTP_200_OK
-        )
+
+@method_decorator(
+    name="get",
+    decorator=swagger_auto_schema(
+        tags=["Comments"],
+        operation_summary="List Post Comments",
+        operation_description="Retrieve all comments on a specific blog post.",
+    ),
+)
+@method_decorator(
+    name="post",
+    decorator=swagger_auto_schema(
+        tags=["Comments"],
+        operation_summary="Add a Comment",
+        operation_description=(
+            "Add a new comment to a blog post using only content. "
+            "Any logged-in user can comment; the authenticated user is automatically assigned as the author."
+        ),
+        request_body=CommentWriteSerializer,
+        responses={201: CommentSerializer},
+    ),
+)
+class PostCommentListCreateView(ResponseSerializerMixin, generics.ListCreateAPIView):
+    serializer_class = CommentSerializer
+    response_serializer_class = CommentSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_serializer_class(self):
+        request = getattr(self, "request", None)
+        if request and request.method == "POST":
+            return CommentWriteSerializer
+        return CommentSerializer
+
+    def get_post(self):
+        return get_object_or_404(Post, pk=self.kwargs["pk"])
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return Comment.objects.none()
+        post = self.get_post()
+        return Comment.objects.filter(post=post).select_related("author", "post")
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        # Attach the authenticated user from JWT auth as comment author; ignore any client-sent author/userId.
+        self.perform_create(serializer)
+        headers = self.get_success_headers(serializer.data)
+        return self._serialize_response(serializer.instance, status.HTTP_201_CREATED, headers=headers)
+
+    def perform_create(self, serializer):
+        post = self.get_post()
+        serializer.save(post=post, author=self.request.user)
+
+
+@method_decorator(
+    name="get",
+    decorator=swagger_auto_schema(
+        tags=["Comments"],
+        operation_summary="Retrieve a Comment",
+        operation_description="Retrieve details of a specific comment by ID.",
+    ),
+)
+@method_decorator(
+    name="patch",
+    decorator=swagger_auto_schema(
+        tags=["Comments"],
+        operation_summary="Update a Comment",
+        operation_description="Update an existing comment's content. Only the comment owner can update it.",
+        request_body=CommentWriteSerializer,
+        responses={200: CommentSerializer},
+    ),
+)
+@method_decorator(
+    name="delete",
+    decorator=swagger_auto_schema(
+        tags=["Comments"],
+        operation_summary="Delete a Comment",
+        operation_description="Delete an existing comment. Only the comment owner can delete it.",
+    ),
+)
+class CommentDetailView(ResponseSerializerMixin, generics.RetrieveUpdateDestroyAPIView):
+    queryset = Comment.objects.select_related("author", "post")
+    serializer_class = CommentSerializer
+    response_serializer_class = CommentSerializer
+    permission_classes = [IsAuthenticated, IsOwnerOrReadOnly]
+    http_method_names = ["get", "patch", "delete", "head", "options"]
+
+    def get_serializer_class(self):
+        request = getattr(self, "request", None)
+        if request and request.method == "PATCH":
+            return CommentWriteSerializer
+        return CommentSerializer
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        self.perform_update(serializer)
+        return self._serialize_response(serializer.instance, status.HTTP_200_OK)
