@@ -9,6 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import Comment, Like, Post
+from .pagination import CustomPagination
 from .permissions import CanCreateBlogOrReadOnly, IsOwnerOrReadOnly
 from .serializers import (
     CommentSerializer,
@@ -19,10 +20,8 @@ from .serializers import (
 
 
 class ResponseSerializerMixin:
-    """Serialize write responses using a dedicated read serializer."""
-
     response_serializer_class = None
-
+    
     def _serialize_response(self, instance, status_code, headers=None):
         response_serializer = self.response_serializer_class(
             instance,
@@ -92,6 +91,7 @@ class PostViewSet(ResponseSerializerMixin, viewsets.ModelViewSet):
     serializer_class = PostSerializer
     response_serializer_class = PostSerializer
     permission_classes = [IsAuthenticated, CanCreateBlogOrReadOnly, IsOwnerOrReadOnly]
+    pagination_class = CustomPagination
 
     def get_serializer_class(self):
         if self.action in ("create", "update", "partial_update"):
@@ -219,6 +219,7 @@ class PostCommentListCreateView(ResponseSerializerMixin, generics.ListCreateAPIV
     serializer_class = CommentSerializer
     response_serializer_class = CommentSerializer
     permission_classes = [IsAuthenticated]
+    pagination_class = CustomPagination
 
     def get_serializer_class(self):
         request = getattr(self, "request", None)
